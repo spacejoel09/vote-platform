@@ -17,8 +17,17 @@ io.on('connection', function (socket) {
   });
 });
 
+var dbHost = process.env.DB_HOST || 'db';
+var dbUser = process.env.DB_USER || 'postgres';
+var dbName = process.env.DB_NAME || 'postgres';
+var dbPassword = process.env.POSTGRES_PASSWORD || 'postgres';
+
 var pool = new Pool({
-  connectionString: 'postgres://postgres:postgres@db/postgres'
+  host: dbHost,
+  port: process.env.DB_PORT || 5432,
+  user: dbUser,
+  password: dbPassword,
+  database: dbName
 });
 
 async.retry(

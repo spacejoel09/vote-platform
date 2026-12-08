@@ -1,0 +1,112 @@
+---
+- name: Проверить наличие /dev/md0
+  ansible.builtin.stat:
+    path: /dev/md0
+  register: md0_stat
+
+- name: Проверить суперблок mdadm на /dev/sdb
+  ansible.builtin.command: mdadm --examine /dev/sdb
+  register: sdb_md
+  changed_when: false
+  failed_when: false
+
+- name: Проверить суперблок mdadm на /dev/sdc
+  ansible.builtin.command: mdadm --examine /dev/sdc
+  register: sdc_md
+  changed_when: false
+  failed_when: false
+
+- name: Собрать RAID 1 /dev/md0 из /dev/sdb и /dev/sdc
+  ansible.builtin.command: >
+    mdadm --create --verbose /dev/md0
+    --level=1 --raid-devices=2 /dev/sdb /dev/sdc
+    --metadata=1.2 --run
+  when:
+    - not md0_stat.stat.exists
+    - sdb_md.rc != 0
+    - sdc_md.rc != 0
+
+- name: Убедиться, что каталог /etc/mdadm существует
+  ansible.builtin.file:
+    path: /etc/mdadm
+    state: directory
+    mode: "0755"
+
+- name: Получить актуальную строку конфигурации mdadm
+  ansible.builtin.shell: set -o pipefail && mdadm --detail --scan
+  args:
+    executable: /bin/bash
+  register: mdadm_scan
+  changed_when: false
+
+- name: Записать конфигурацию RAID в /etc/mdadm/mdadm.conf
+  ansible.builtin.copy:
+    dest: /etc/mdadm/mdadm.conf
+    content: "{{ mdadm_scan.stdout }}\n"
+    mode: "0644"
+  register: mdadm_conf
+
+- name: Обновить initramfs при изменении /etc/mdadm/mdadm.conf
+  ansible.builtin.command: update-initramfs -u
+  when: mdadm_conf.changed
+
+- name: Создать Volume Group vg_data поверх /dev/md0
+  community.general.lvg:
+    vg: vg_data
+    pvs: /dev/md0
+
+- name: Создать Logical Volume lv_docker (5G)
+  community.general.lvol:
+    vg: vg_data
+    lv: lv_docker
+    size: 5g
+
+- name: Создать Logical Volume lv_pgdata (2G)
+  community.general.lvol:
+    vg: vg_data
+    lv: lv_pgdata
+    size: 2g
+
+- name: Отформатировать lv_docker в ext4
+  community.general.filesystem:
+    fstype: ext4
+    dev: /dev/vg_data/lv_docker
+
+- name: Отформатировать lv_pgdata в ext4
+  community.general.filesystem:
+    fstype: ext4
+    dev: /dev/vg_data/lv_pgdata
+
+- name: Создать точки монтирования /var/lib/docker и /srv/pgdata
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /var/lib/docker
+    - /srv/pgdata
+- name: Получить UUID для lv_docker
+  ansible.builtin.command: blkid -s UUID -o value /dev/vg_data/lv_docker
+  register: lv_docker_uuid
+  changed_when: false
+
+- name: Получить UUID для lv_pgdata
+  ansible.builtin.command: blkid -s UUID -o value /dev/vg_data/lv_pgdata
+  register: lv_pgdata_uuid
+  changed_when: false
+
+- name: Смонтировать lv_docker по UUID с опцией nofail
+  ansible.posix.mount:
+    path: /var/lib/docker
+    src: "UUID={{ lv_docker_uuid.stdout | trim }}"
+    fstype: ext4
+    opts: nofail
+    state: mounted
+
+- name: Смонтировать lv_pgdata по UUID с опцией nofail
+  ansible.posix.mount:
+    path: /srv/pgdata
+    src: "UUID={{ lv_pgdata_uuid.stdout | trim }}"
+    fstype: ext4
+    opts: nofail
+    state: mounted

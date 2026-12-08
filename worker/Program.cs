@@ -16,7 +16,8 @@ namespace Worker
         {
             try
             {
-                var pgsql = OpenDbConnection("Server=db;Username=postgres;Password=postgres;");
+                string dbConnString = BuildDbConnectionString();
+                var pgsql = OpenDbConnection(dbConnString);
                 var redisConn = OpenRedisConnection("redis");
                 var redis = redisConn.GetDatabase();
 
@@ -32,24 +33,28 @@ namespace Worker
                     Thread.Sleep(100);
 
                     // Reconnect redis if down
-                    if (redisConn == null || !redisConn.IsConnected) {
+                    if (redisConn == null || !redisConn.IsConnected)
+                    {
                         Console.WriteLine("Reconnecting Redis");
                         redisConn = OpenRedisConnection("redis");
                         redis = redisConn.GetDatabase();
                     }
+
                     string json = redis.ListLeftPopAsync("votes").Result;
                     if (json != null)
                     {
                         var vote = JsonConvert.DeserializeAnonymousType(json, definition);
                         Console.WriteLine($"Processing vote for '{vote.vote}' by '{vote.voter_id}'");
+
                         // Reconnect DB if down
                         if (!pgsql.State.Equals(System.Data.ConnectionState.Open))
                         {
                             Console.WriteLine("Reconnecting DB");
-                            pgsql = OpenDbConnection("Server=db;Username=postgres;Password=postgres;");
+                            pgsql = OpenDbConnection(dbConnString);
                         }
                         else
-                        { // Normal +1 vote requested
+                        {
+                            // Normal +1 vote requested
                             UpdateVote(pgsql, vote.voter_id, vote.vote);
                         }
                     }
@@ -64,6 +69,23 @@ namespace Worker
                 Console.Error.WriteLine(ex.ToString());
                 return 1;
             }
+        }
+
+        private static string BuildDbConnectionString()
+        {
+            var host = Environment.GetEnvironmentVariable("DB_HOST");
+            if (string.IsNullOrWhiteSpace(host)) host = "db";
+
+            var user = Environment.GetEnvironmentVariable("DB_USER");
+            if (string.IsNullOrWhiteSpace(user)) user = "postgres";
+
+            var database = Environment.GetEnvironmentVariable("DB_NAME");
+            if (string.IsNullOrWhiteSpace(database)) database = "postgres";
+
+            var password = Environment.GetEnvironmentVariable("POSTGRES_PASSWORD");
+            if (string.IsNullOrWhiteSpace(password)) password = "postgres";
+
+            return $"Server={host};Username={user};Password={password};Database={database};";
         }
 
         private static NpgsqlConnection OpenDbConnection(string connectionString)
