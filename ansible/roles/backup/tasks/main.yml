@@ -1,0 +1,153 @@
+- name: Создать /usr/local/sbin/vote-backup.sh (C1, C2)
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/vote-backup.sh
+    owner: root
+    group: root
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      BACKUP_ROOT="/var/backups/vote"
+      STAMP="$(date +%Y-%m-%d_%H%M%S)"
+      TARGET_DIR="${BACKUP_ROOT}/${STAMP}"
+      mkdir -p "$TARGET_DIR"
+
+      # 1. Логический дамп PostgreSQL (db.sql.gz)
+      docker compose --project-directory /opt/vote -f /opt/vote/compose.yaml exec -T db \
+        pg_dump -U postgres -d postgres | gzip > "${TARGET_DIR}/db.sql.gz"
+
+      # 2. Архив каталога данных PostgreSQL (pgdata.tar.gz)
+      tar -czf "${TARGET_DIR}/pgdata.tar.gz" -C /srv/pgdata data
+
+      # 3. Конфигурация стека
+      cp /opt/vote/compose.yaml "${TARGET_DIR}/compose.yaml"
+      cp /opt/vote/nginx/default.conf "${TARGET_DIR}/default.conf"
+      cp /opt/vote/.env "${TARGET_DIR}/.env"
+
+      # 4. Контрольные суммы (SHA256SUMS)
+      (
+        cd "$TARGET_DIR"
+        sha256sum db.sql.gz pgdata.tar.gz compose.yaml default.conf .env > SHA256SUMS
+      )
+
+      # Удаляем локальные снимки старше 7 дней
+      find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +
+
+      # Отправка на backup01
+      rsync -az \
+        -e "ssh -i /root/.ssh/id_backup -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+        "${TARGET_DIR}/" "vbackup@backup01:vote/${STAMP}/"
+  when: inventory_hostname == 'app01'
+
+- name: Создать /usr/local/sbin/vote-restore.sh (C1)
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/vote-restore.sh
+    owner: root
+    group: root
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      RESTORE_BASE="/var/backups/vote-restore"
+      mkdir -p "$RESTORE_BASE"
+
+      SSH_OPTS="-i /root/.ssh/id_backup -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+
+      if [[ -n "${1:-}" ]]; then
+        SNAP="$1"
+      else
+        SNAP="$(rsync --list-only -e "ssh ${SSH_OPTS}" "vbackup@backup01:vote/" \
+          | awk '/^d/ && $NF ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$/ {print $NF}' \
+          | sort | tail -n 1)"
+      fi
+
+      if [[ -z "${SNAP:-}" ]]; then
+        echo "No backup snapshot found in vbackup@backup01:vote/" >&2
+        exit 1
+      fi
+
+      LOCAL_SNAP="${RESTORE_BASE}/${SNAP}"
+      mkdir -p "$LOCAL_SNAP"
+
+      rsync -az -e "ssh ${SSH_OPTS}" "vbackup@backup01:vote/${SNAP}/" "${LOCAL_SNAP}/"
+
+      if [[ -f "${LOCAL_SNAP}/db.sql.gz" ]]; then
+        gunzip -c "${LOCAL_SNAP}/db.sql.gz" | docker compose --project-directory /opt/vote -f /opt/vote/compose.yaml exec -T db \
+          psql -U postgres -d postgres
+      fi
+
+      echo "Restored snapshot: ${SNAP}"
+  when: inventory_hostname == 'app01'
+
+- name: Удалить старую cron-задачу бэкапа (переходим на systemd timer)
+  ansible.builtin.cron:
+    name: "Vote platform backup"
+    user: root
+    state: absent
+  when: inventory_hostname == 'app01'
+
+- name: Создать unit-файл /etc/systemd/system/vote-backup.service (C1, C2)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/vote-backup.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Vote platform backup service
+      After=network-online.target docker.service
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/vote-backup.sh
+  when: inventory_hostname == 'app01'
+
+- name: Создать таймер /etc/systemd/system/vote-backup.timer (C1)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/vote-backup.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Run Vote platform backup periodically
+
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=15min
+      Unit=vote-backup.service
+
+      [Install]
+      WantedBy=timers.target
+  when: inventory_hostname == 'app01'
+
+- name: Включить и запустить vote-backup.timer (C1)
+  ansible.builtin.systemd:
+    name: vote-backup.timer
+    daemon_reload: true
+    enabled: true
+    state: started
+  when: inventory_hostname == 'app01'
+
+- name: Запустить vote-backup.service для проверки создания снимка (C2)
+  ansible.builtin.systemd:
+    name: vote-backup.service
+    state: started
+  when: inventory_hostname == 'app01'
+
+- name: Очистить старые плоские файлы из vbackup@backup01:vote/ перед новым форматом
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /home/vbackup/vote/compose.yaml
+    - /home/vbackup/vote/default.conf
+  when: inventory_hostname == 'backup01'
+
+- name: Выполнить первичный бэкап в формате YYYY-MM-DD_HHMMSS (C2)
+  ansible.builtin.command: /usr/local/sbin/vote-backup.sh
+  changed_when: true
+  when: inventory_hostname == 'app01'

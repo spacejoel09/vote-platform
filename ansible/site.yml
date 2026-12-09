@@ -4,8 +4,14 @@
   become: true
   vars_files:
     - ../group_vars/all/vault.yml
-
   roles:
     - storage
-    - docker
     - app
+
+- name: Настройка резервного копирования на app01 и backup01
+  hosts: app01,backup01
+  become: true
+  vars_files:
+    - ../group_vars/all/vault.yml
+  roles:
+    - backup
