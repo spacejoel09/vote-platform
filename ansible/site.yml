@@ -1,19 +1,11 @@
 ---
-- name: Setting up connection
-  hosts: all
+- name: Настройка узла приложения app01 (storage, docker, voting app)
+  hosts: app
   become: true
-  roles:
-    - common
-- name: Develop storage
-  hosts: client
-  become: true
+  vars_files:
+    - ../group_vars/all/vault.yml
+
   roles:
     - storage
+    - docker
     - app
-
-- name: build backup
-  hosts: backup
-  become: true
-  roles:
-     - backup
-
